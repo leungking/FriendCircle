@@ -2,6 +2,20 @@
 (function () {
     'use strict';
 
+    /* ============ 跨域媒体 Referer 策略 ============ */
+    /* B 站 CDN 按 Referer 做防盗链：带非 B 站 Referer 时，边缘节点未缓存的
+       区间回源会被拒（表现为 ERR_CONTENT_LENGTH_MISMATCH / ERR_EMPTY_RESPONSE）。
+       确保文档策略为 same-origin，让跨域取流不带 Referer；主题页已有该 meta，
+       这里兜底独立测试页等未声明的页面 */
+    (function () {
+        var head = document.head || document.documentElement;
+        if (document.querySelector('meta[name="referrer"]')) return;
+        var meta = document.createElement('meta');
+        meta.setAttribute('name', 'referrer');
+        meta.setAttribute('content', 'same-origin');
+        head.appendChild(meta);
+    })();
+
     /* ============ 暗色模式切换 ============ */
     var themeToggle = document.getElementById('fc-theme-toggle');
     if (themeToggle) {
@@ -255,13 +269,12 @@
                         listEle.insertAdjacentElement('afterend', lb);
                     }
                 }
-                /* 多曲目（音乐列表）：上一首/下一首，右侧与播放键并排 */
+                /* 多曲目（音乐列表）：下一首，右侧与播放键并排 */
                 var audios = ap.options && ap.options.audio;
                 if (Array.isArray(audios) && audios.length > 1) {
-                    /* 多曲标记：CSS 据此把播放键移到上一首/下一首中间；单曲时播放键贴右侧边 */
+                    /* 多曲标记：CSS 据此把播放键左移给下一首让位；单曲时播放键贴右侧边 */
                     ap.container.classList.add('fc-apmulti');
-                    [['fc-apprev', '上一首', ap.skipBack, '<path d="M7 5h2.6v14H7zM20 5v14L10.8 12z"/>'],
-                     ['fc-apnext', '下一首', ap.skipForward, '<path d="M14.4 5H17v14h-2.6zM4 5v14l9.2-7z"/>']]
+                    [['fc-apnext', '下一首', ap.skipForward, '<path d="M14.4 5H17v14h-2.6zM4 5v14l9.2-7z"/>']]
                         .forEach(function (it) {
                             if (body.querySelector('.' + it[0])) return;
                             var nb = document.createElement('button');
@@ -644,12 +657,56 @@
         } catch (e) {}
     }
 
+    /* 以服务端 cookie 为唯一事实源：游客表单的 author/mail/url 隐藏域由 PHP 按 cookie
+       渲染（服务端写的 cookie 是 HttpOnly，JS 读不到），初始化时据此校正 localStorage：
+       服务端有身份 → 回填/覆盖本地；服务端已无身份 → 清掉本地残留，避免资料区仍显示
+       服务端已不认识的游客。登录态表单没有游客字段，或页面无评论表单时保持本地不动 */
+    function fcSyncGuestFromServer() {
+        var forms = document.querySelectorAll('.fc-inline-form');
+        var form = null;
+        for (var i = 0; i < forms.length; i++) {
+            if (forms[i].querySelector('[name="author"]')) {
+                form = forms[i];
+                break;
+            }
+        }
+        if (!form) return;
+        var server = {};
+        ['author', 'mail', 'url'].forEach(function (name) {
+            var input = form.querySelector('[name="' + name + '"]');
+            if (input && input.value.trim()) server[name] = input.value.trim();
+        });
+        var local = {};
+        try {
+            local = JSON.parse(localStorage.getItem('fc-commenter') || '{}') || {};
+        } catch (e) {}
+        if (!server.author) {
+            /* cookie 已过期/被删：本地记录同步作废 */
+            if (local.author) {
+                try { localStorage.removeItem('fc-commenter'); } catch (e) {}
+            }
+            return;
+        }
+        if (local.author === server.author
+            && (local.mail || '') === (server.mail || '')
+            && (local.url || '') === (server.url || '')
+            && local.ts && Date.now() - local.ts <= FC_REMEMBER_TTL) {
+            return; /* 两侧一致且未过期：保留本地 ts（续期时间仍以评论成功为准） */
+        }
+        server.ts = Date.now();
+        try {
+            localStorage.setItem('fc-commenter', JSON.stringify(server));
+        } catch (e) {}
+    }
+
     function fcSaveCommenter(form) {
         var info = { ts: Date.now() };
         ['author', 'mail', 'url'].forEach(function (name) {
             var input = form.querySelector('[name="' + name + '"]');
             if (input && input.value.trim()) info[name] = input.value.trim();
         });
+        /* 登录态表单没有游客字段：不覆盖之前留下的游客本地记录 */
+        if (!info.author) return;
         try {
             localStorage.setItem('fc-commenter', JSON.stringify(info));
         } catch (e) {}
@@ -1151,11 +1208,26 @@
         input.focus();
     }
 
+    /* 表情面板作用域：优先最近的表单，否则取触发按钮的父容器——评论框之外的组件
+       只要放置 .owo-trigger + .owo-box 即可复用整套面板 */
+    function fcOwOScope(trigger) {
+        return trigger.closest('form') || trigger.parentElement;
+    }
+
+    /* 表情插入目标：作用域内可用 data-owo-target 指定选择器，缺省取多行/单行输入框 */
+    function fcOwOTarget(box) {
+        var scope = box.closest('form') || box.parentElement;
+        if (!scope) return null;
+        var sel = scope.getAttribute('data-owo-target');
+        return (sel && scope.querySelector(sel)) ||
+            scope.querySelector('.fc-inline-input, textarea, input[type="text"], input:not([type])');
+    }
+
     document.addEventListener('click', function (e) {
         var trigger = e.target.closest('.owo-trigger');
         if (trigger) {
-            var form = trigger.closest('.fc-inline-form');
-            var box = form && form.querySelector('.owo-box');
+            var scope = fcOwOScope(trigger);
+            var box = scope && scope.querySelector('.owo-box');
             if (!box) return;
             var opening = box.hidden;
             fcCloseOwO();
@@ -1184,7 +1256,7 @@
         var item = e.target.closest('.owo-item');
         if (item) {
             var itemBox = item.closest('.owo-box');
-            var input = itemBox.closest('.fc-inline-form').querySelector('.fc-inline-input');
+            var input = fcOwOTarget(itemBox);
             // 图片表情插入 {:码:}（服务端渲染时还原为图片），文本表情直接插入
             fcInsertToInput(input, item.dataset.raw ? item.dataset.text : '{:' + item.dataset.text + ':}');
             return;
@@ -1218,7 +1290,9 @@
             var input = searchModal.querySelector('.fc-search-input');
             if (input) {
                 input.value = '';
-                input.focus();
+                requestAnimationFrame(function () {
+                    requestAnimationFrame(function () { input.focus(); });
+                });
             }
         };
         var fcCloseSearch = function () {
@@ -1339,7 +1413,8 @@
 
     /* ============ 图片灯箱 ============ */
     (function () {
-        var SEL = '.fc-photo > img, .fc-detail-text img, .fc-page-card img';
+        // 表情图片（.fc-owo-emoji）不参与灯箱
+        var SEL = '.fc-photo > img, .fc-detail-text img:not(.fc-owo-emoji), .fc-page-card img:not(.fc-owo-emoji)';
         var box = null, img = null, prevBtn = null, nextBtn = null, counter = null;
         var gallery = [], index = 0;
         var downX = 0, downY = 0, tracking = false, swiped = false, sliding = false;
@@ -1491,9 +1566,330 @@
         });
     })();
 
+    /* ============ 视频观看记录（分集 + 进度） ============ */
+    /* 键为分集列表首集地址：同一动态的列表页与详情页键一致；
+       记录分集序号与秒数，详情页初始化时按记录选集并续播 */
+    var FC_VH_KEY = 'fc-video-history';
+    var FC_VH_MAX = 30;
+    function fcVhRead() {
+        try {
+            var raw = localStorage.getItem(FC_VH_KEY);
+            var data = raw ? JSON.parse(raw) : {};
+            return data && typeof data === 'object' ? data : {};
+        } catch (e) {
+            return {};
+        }
+    }
+    function fcVhWrite(data) {
+        try {
+            localStorage.setItem(FC_VH_KEY, JSON.stringify(data));
+        } catch (e) {}
+    }
+    function fcVhGet(key) {
+        if (!key) return null;
+        var item = fcVhRead()[key];
+        return item && typeof item.t === 'number' ? item : null;
+    }
+    function fcVhSave(key, index, time) {
+        if (!key) return;
+        var data = fcVhRead();
+        data[key] = { i: index || 0, t: Math.max(0, Math.round(time || 0)), ts: Date.now() };
+        /* 仅保留最近 FC_VH_MAX 条，避免 localStorage 无限增长 */
+        var keys = Object.keys(data);
+        if (keys.length > FC_VH_MAX) {
+            keys.sort(function (a, b) { return (data[a].ts || 0) - (data[b].ts || 0); });
+            keys.slice(0, keys.length - FC_VH_MAX).forEach(function (k) { delete data[k]; });
+        }
+        fcVhWrite(data);
+    }
+    /* 各播放器登记写入函数：PJAX 切页不触发 pause/pagehide，离开前主动落盘 */
+    var fcVhSavers = [];
+    function fcVhFlush() {
+        fcVhSavers.forEach(function (item) {
+            if (!item.el.isConnected) return;
+            try { item.save(); } catch (e) {}
+        });
+        /* 顺手剔除已随换页移除的播放器，避免登记表在长会话中持续增长 */
+        fcVhSavers = fcVhSavers.filter(function (item) { return item.el.isConnected; });
+    }
+    window.fcVideoHistoryFlush = fcVhFlush;
+    window.addEventListener('pagehide', fcVhFlush);
+
     /* ============ 短代码播放器初始化（APlayer / ArtPlayer） ============ */
     /* media.php 输出 .aplayer / .fc-video 容器，首次与 PJAX 切页后均需执行；
        APlayer 游离 audio 在 play 时手动标记互斥时间戳，ArtPlayer 的 video 在 DOM 内自动接管 */
+    /* ============ HLS（m3u8）播放支持 ============ */
+    /* 统一经 Artplayer customType 接管 m3u8：有 MSE 的浏览器优先 hls.js（首次遇到才加载），
+       仅无 MSE 的（iOS Safari 等）退回 video 原生 HLS。
+       不能按 canPlayType 判断——Edge / 部分内核会声称支持原生 HLS 但实际播不了 */
+    var fcMseOk = (function () {
+        try {
+            return !!(window.MediaSource &&
+                typeof MediaSource.isTypeSupported === 'function' &&
+                MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E,mp4a.40.2"'));
+        } catch (e) {
+            return false;
+        }
+    })();
+    var fcHlsQueue = null;
+    function fcLoadHls(cb) {
+        if (window.Hls) { cb(); return; }
+        if (fcHlsQueue) { fcHlsQueue.push(cb); return; }
+        fcHlsQueue = [cb];
+        var s = document.createElement('script');
+        s.src = (window.fcThemeUrl || '') + '/assets/lib/hls.min.js';
+        s.onload = function () {
+            var queue = fcHlsQueue || [];
+            fcHlsQueue = null;
+            queue.forEach(function (fn) { fn(); });
+        };
+        s.onerror = function () { fcHlsQueue = null; };
+        document.head.appendChild(s);
+    }
+    /* 是否为 m3u8：路径以 .m3u8 结尾，或地址被代理包进查询参数
+       （如 ?action=m3u8&url=https://源站/…/index.m3u8），此时扩展名判定会拿到 php */
+    function fcIsHls(url) {
+        return /\.m3u8(?:[?#&]|$)/i.test(String(url || ''));
+    }
+    /* m3u8 挂载（分集切换时先销毁旧实例）；致命错误按类型重连或恢复 */
+    function fcAttachHls(video, src, player) {
+        if (player.fcHls) {
+            try { player.fcHls.destroy(); } catch (e) {}
+            player.fcHls = null;
+        }
+        /* 播放列表取不到时（如代理路由 404）有限重试后提示，避免无反馈地空转 */
+        var fail = function (notice) {
+            if (player.fcHls) {
+                try { player.fcHls.destroy(); } catch (e) {}
+                player.fcHls = null;
+            }
+            if (notice) {
+                try { player.notice.show = notice; } catch (e) {}
+            }
+        };
+        var attach = function () {
+            var Hls = window.Hls;
+            if (Hls && Hls.isSupported()) {
+                var hls = new Hls({ enableWorker: true });
+                var netTries = 0;
+                player.fcHls = hls;
+                hls.on(Hls.Events.ERROR, function (evt, data) {
+                    if (!data || !data.fatal) return;
+                    if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                        netTries += 1;
+                        if (netTries > 3) {
+                            var code = data.response && data.response.code ? 'HTTP ' + data.response.code : '网络错误';
+                            fail('视频地址无法访问（' + code + '）');
+                            return;
+                        }
+                        try { hls.startLoad(); } catch (e) {}
+                    } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                        try { hls.recoverMediaError(); } catch (e) {}
+                    } else {
+                        fail('视频格式不支持或已失效');
+                    }
+                });
+                /* 清单解析完成：列表页自动播放若在 hls 就绪前发起过，这里补一次起播
+                   （详情页有声自动播放保持不静音） */
+                hls.on(Hls.Events.MANIFEST_PARSED, function () {
+                    netTries = 0;
+                    if (player.fcWantPlay && player.paused) {
+                        if (!player.container.classList.contains('vc-detail')) {
+                            player.muted = true;
+                        }
+                        var pp = player.play();
+                        if (pp && pp.catch) pp.catch(function () {});
+                    }
+                });
+                hls.attachMedia(video);
+                hls.loadSource(src);
+                return;
+            }
+            /* 无 MSE（iOS Safari 等）：退回原生 HLS */
+            if (video.canPlayType && video.canPlayType('application/vnd.apple.mpegurl')) {
+                video.src = src;
+                return;
+            }
+            fail(window.Hls ? '当前浏览器不支持 m3u8 播放' : '播放组件加载失败');
+        };
+        /* 有 MSE 才按需下载 hls.js；无 MSE 直接走原生，不额外请求 */
+        if (window.Hls || !fcMseOk) attach(); else fcLoadHls(attach);
+    }
+
+    /* ============ DASH（mpd）播放支持 ============ */
+    /* 与 HLS 一致：统一经 Artplayer customType 接管，首次遇到才加载 dash.js；
+       本站 bili.php?action=mpd 输出的清单同时包含 1080P 画面与音轨 */
+    var fcDashQueue = null;
+    function fcLoadDash(cb) {
+        if (window.dashjs) { cb(); return; }
+        if (fcDashQueue) { fcDashQueue.push(cb); return; }
+        fcDashQueue = [cb];
+        var s = document.createElement('script');
+        s.src = (window.fcThemeUrl || '') + '/assets/lib/dash.all.min.js';
+        s.onload = function () {
+            var queue = fcDashQueue || [];
+            fcDashQueue = null;
+            queue.forEach(function (fn) { fn(); });
+        };
+        s.onerror = function () { fcDashQueue = null; };
+        document.head.appendChild(s);
+    }
+    /* 是否为 DASH：本站 B 站解析端点（action=mpd）或 .mpd 地址 */
+    function fcIsDash(url) {
+        return /[?&]action=mpd(?:[&#]|$)/i.test(String(url || ''))
+            || /\.mpd(?:[?#&]|$)/i.test(String(url || ''));
+    }
+    /* B 站视频链接 → 本站 MPD 端点（保留分 P 参数）；非 B 站地址返回空串 */
+    function fcBiliMpd(url) {
+        var s = String(url || '');
+        if (!/(?:bilibili\.com|b23\.tv)/i.test(s)) return '';
+        var p = 1;
+        var m = s.match(/[?&]p=(\d+)/);
+        if (m) p = parseInt(m[1], 10) || 1;
+        return (window.fcThemeUrl || '') + '/bili.php?action=mpd&p=' + p + '&url=' + encodeURIComponent(s);
+    }
+    /* DASH 挂载（切换来源前先重置旧实例，避免它继续往同一 video 写流） */
+    function fcAttachDash(video, src, player) {
+        if (player.fcDash) {
+            try { player.fcDash.reset(); } catch (e) {}
+            player.fcDash = null;
+        }
+        var tries = 0;
+        var stallTimer = null;
+        var stableTimer = null;
+        var pendingSeek = 0;
+        var lastRecoverAt = 0;
+        var fail = function (notice) {
+            if (player.fcDash) {
+                try { player.fcDash.reset(); } catch (e) {}
+                player.fcDash = null;
+            }
+            if (notice) { try { player.notice.show = notice; } catch (e) {} }
+        };
+        var attach = function (url) {
+            var dashjs = window.dashjs;
+            if (!dashjs) { fail('播放组件加载失败'); return; }
+            var dp = dashjs.MediaPlayer().create();
+            player.fcDash = dp;
+            dp.on('error', function (e) {
+                /* 输出具体错误码，便于区分是清单、分片还是解码问题 */
+                try {
+                    var de = (e && e.error) || {};
+                    console.error('[fc-dash]', de.code, de.message, de);
+                } catch (er) {}
+                if (!recover()) { fail('视频源在 CDN 边缘暂不可用，请稍后刷新重试'); }
+            });
+            /* 清单就绪前的起播（列表页自动播放/切集）会失败，这里按意图补一次起播
+               （详情页有声自动播放保持不静音） */
+            dp.on('canPlay', function () {
+                if (pendingSeek > 0) {
+                    try { player.currentTime = pendingSeek; } catch (e) {}
+                    pendingSeek = 0;
+                }
+                if (player.fcWantPlay && player.paused) {
+                    if (!player.container.classList.contains('vc-detail')) {
+                        player.muted = true;
+                    }
+                    var pp = player.play();
+                    if (pp && pp.catch) pp.catch(function () {});
+                }
+            });
+            try {
+                dp.initialize(video, url, false);
+            } catch (e) { fail('视频格式不支持'); return; }
+            /* 长视频加大缓冲，提前拉取后续分片（dash.js v5 的节点名是 buffer，不是 buffering）。
+               B 站边缘对冷分片首次回源时常直接断连，分片重试次数/间隔加长后再放弃 */
+            try {
+                dp.updateSettings({
+                    streaming: {
+                        fragmentRequestTimeout: 20000,
+                        retryAttempts: {
+                            MediaSegment: 6,
+                            InitializationSegment: 5,
+                            IndexSegment: 5,
+                            MPD: 5
+                        },
+                        retryIntervals: {
+                            MediaSegment: 2000,
+                            InitializationSegment: 2000,
+                            IndexSegment: 2000,
+                            MPD: 2000
+                        },
+                        buffer: {
+                            stableBufferTime: 60,
+                            bufferTimeAtTopQuality: 90,
+                            bufferTimeAtTopQualityLongForm: 180,
+                            longFormContentDurationThreshold: 600
+                        }
+                    }
+                });
+            } catch (e) {}
+        };
+        /* 卡住/分片报错时重新拉流续播：清空旧实例、跳到原进度、按原播放意图继续。
+           本站 MPD 端点额外要求新清单（fresh）并轮换轨道文件/备用节点（alt），
+           避开当前边缘节点上分片残缺的那份文件；其它 mpd 地址原样重连。
+           5 秒内重复触发（报错与卡住监听同时命中）只算一次，避免快速耗尽次数 */
+        var recover = function () {
+            if (tries >= 5 || !window.dashjs) return false;
+            var now = Date.now();
+            if (now - lastRecoverAt < 5000) return true;
+            lastRecoverAt = now;
+            tries += 1;
+            /* 能走到恢复说明卡住前确实在播（用户点播或自动播放），
+               置回起播意图，新实例就绪后自动续播 */
+            player.fcWantPlay = true;
+            var cur = 0;
+            try { cur = Number(player.currentTime) || 0; } catch (e) {}
+            pendingSeek = cur > 0 ? cur : 0;
+            if (player.fcDash) {
+                try { player.fcDash.reset(); } catch (e) {}
+                player.fcDash = null;
+            }
+            var next = src;
+            if (/[?&]action=mpd(?:[&#]|$)/i.test(src)) {
+                next += '&fresh=1&alt=' + tries + '&_r=' + now;
+            }
+            attach(next);
+            return true;
+        };
+        var clearStall = function () {
+            if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+        };
+        /* 缓冲耗尽导致的卡住：等待超过 12 秒仍未恢复就重新拉流续播；
+           恢复后连续播放 20 秒视为稳定，重置恢复次数，便于下次再卡继续恢复。
+           注意卡住时 video.paused 仍为 false（只是等数据），不能拿它判断是否在播 */
+        var onPlaying = function () {
+            clearStall();
+            if (stableTimer) return;
+            stableTimer = setTimeout(function () {
+                stableTimer = null;
+                tries = 0;
+            }, 20000);
+        };
+        var onWaiting = function () {
+            if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; }
+            if (stallTimer) return;
+            stallTimer = setTimeout(function () {
+                stallTimer = null;
+                /* 卡住时 paused 为 false；只有用户主动暂停/滚出视口才会是 true。
+                   这里不依赖 fcWantPlay（详情页用户手动点播时没有该标记） */
+                if (player.paused) return;
+                if (!recover()) { fail('视频源在 CDN 边缘暂不可用，请稍后刷新重试'); }
+            }, 12000);
+        };
+        if (player.fcDashCleanup) { player.fcDashCleanup(); }
+        player.on('video:playing', onPlaying);
+        player.on('video:waiting', onWaiting);
+        player.fcDashCleanup = function () {
+            clearStall();
+            if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; }
+            try { player.off('video:playing', onPlaying); } catch (e) {}
+            try { player.off('video:waiting', onWaiting); } catch (e) {}
+        };
+        if (!fcMseOk) { fail('当前浏览器不支持 DASH 播放'); return; }
+        if (window.dashjs) attach(src); else fcLoadDash(function () { attach(src); });
+    }
+
     function fcInitMedia() {
         if (window.APlayer) {
             document.querySelectorAll('.aplayer').forEach(function (el) {
@@ -1563,6 +1959,10 @@
             });
         }
         if (window.Artplayer) {
+            /* 网页全屏默认留在原位：播放器会被 .fc-page 的层叠上下文困住，
+               被根级悬浮元素（访问统计条 / 悬浮按钮）遮挡。改为全屏期间挂到 body 下，
+               退出时 Artplayer 自动搬回容器 */
+            window.Artplayer.FULLSCREEN_WEB_IN_BODY = true;
             document.querySelectorAll('.fc-video').forEach(function (el) {
                 if (el.fcVideoInited || !el.dataset.url) return;
                 el.fcVideoInited = true;
@@ -1573,15 +1973,32 @@
                     var tabs = box ? box.querySelectorAll('.video-tab') : [];
                     var urls = (el.dataset.urls || el.dataset.url || '')
                         .split('\n').map(function (s) { return s.trim(); })
-                        .filter(function (s) { return s !== ''; });
+                        .filter(function (s) { return s !== ''; })
+                        /* B 站视频链接统一转本站 MPD 端点（1080P 音视频），其余地址原样保留 */
+                        .map(function (s) { return fcBiliMpd(s) || s; });
                     var switchTab = null;
                     if (urls.length > 1) {
-                        el.fcTabIndex = 0;
                         switchTab = function (index) {
                             if (!urls[index] || index === el.fcTabIndex) return;
                             el.fcTabIndex = index;
                             tabs.forEach(function (t, i) { t.classList.toggle('active', i === index); });
+                            /* 切集前销毁旧实例：否则切到普通地址后它仍往同一 video 写分片 */
+                            if (art.fcHls) {
+                                try { art.fcHls.destroy(); } catch (e) {}
+                                art.fcHls = null;
+                            }
+                            if (art.fcDash) {
+                                try { art.fcDash.reset(); } catch (e) {}
+                                art.fcDash = null;
+                            }
+                            /* 逐集声明类型：m3u8 走 HLS、mpd 走 DASH，普通地址清空按扩展名处理 */
+                            art.option.type = fcIsDash(urls[index]) ? 'mpd' : (fcIsHls(urls[index]) ? 'm3u8' : '');
                             art.switchUrl(urls[index]);
+                            /* 切换分集后自动播放新分集（被浏览器策略拦截则停在首帧）；
+                               m3u8 / mpd 需等清单解析，置起播意图后由就绪回调补播 */
+                            art.fcWantPlay = true;
+                            var sp = art.play();
+                            if (sp && sp.catch) sp.catch(function () {});
                             /* 最后一集隐藏「下一集」按钮（同插件） */
                             var last = index >= urls.length - 1;
                             var nextBtn = el.querySelector('.art-icon-next');
@@ -1594,13 +2011,36 @@
                             tab.addEventListener('click', function () { switchTab(i); });
                         });
                     }
+                    /* 详情页窗口视频：有声 + 原生控件，点击/控制条走 Artplayer 原生交互，
+                       无蒙版、不自动播放；页面最后一个视频在播放中滚出视口时自动吸顶小窗续播；
+                       PC 端额外带网页全屏控件（移动端无此必要不提供） */
+                    /* 详情页判定：fc-detail-bar 且非归档列表标题条——作者/分类/标签/
+                       搜索等动态列表页共用 index.php 也会输出 detail-bar，带
+                       fc-archive-bar 标记，应走首页列表逻辑（静音自动播放+灯箱） */
+                    var detailBar = document.querySelector('.fc-detail-bar');
+                    var isDetail = !!detailBar && !detailBar.classList.contains('fc-archive-bar');
+                    /* 观看记录：同一动态的分集列表首集地址作为键（列表页与详情页一致）；
+                       列表页与详情页都按记录选集并续播——详情页看完返回列表也接着进度 */
+                    var histKey = urls[0] || el.dataset.url || '';
+                    var hist = fcVhGet(histKey);
+                    var startIndex = (hist && hist.i > 0 && hist.i < urls.length) ? hist.i : 0;
+                    if (urls.length > 1) el.fcTabIndex = startIndex;
+                    var isMobileUA = /Android|iPhone|iPad|iPod|Mobile|Silk/i.test(navigator.userAgent);
+                    var firstSrc = urls[startIndex] || el.dataset.url;
                     var art = new Artplayer({
                         container: el,
-                        url: el.dataset.url,
+                        url: firstSrc,
+                        /* 显式声明类型：查询参数包裹的地址扩展名不是 m3u8 / mpd，
+                           必须由这里指定才会走 customType；普通地址留空按扩展名自动判定 */
+                        type: fcIsDash(firstSrc) ? 'mpd' : (fcIsHls(firstSrc) ? 'm3u8' : ''),
                         poster: el.dataset.pic || '',
+                        /* m3u8 / mpd 统一由 customType 接管：处理器内部按 MSE 能力选引擎 */
+                        customType: { m3u8: fcAttachHls, mpd: fcAttachDash },
                         setting: true,
                         playbackRate: true,
                         fullscreen: true,
+                        fullscreenWeb: isDetail && !isMobileUA,
+                        pip: isDetail && !isMobileUA,
                         miniProgressBar: true,
                         mutex: false, /* 同上 */
                         lang: 'zh-cn',
@@ -1615,6 +2055,24 @@
                             }
                         }] : []
                     });
+                    /* 按记录选集：同步分集条高亮与「下一集」按钮显隐 */
+                    if (startIndex > 0) {
+                        tabs.forEach(function (t, i) { t.classList.toggle('active', i === startIndex); });
+                        if (startIndex >= urls.length - 1) {
+                            var firstNext = el.querySelector('.art-icon-next');
+                            if (firstNext) {
+                                firstNext.style.display = 'none';
+                                if (firstNext.parentElement) firstNext.parentElement.style.display = 'none';
+                            }
+                        }
+                    }
+                    /* 按记录续播：首次 ready 时定位（自动播放的 ready 监听注册在后，
+                       先定位再播放）；播完的记录保留片尾位置，原样定位 */
+                    if (hist && hist.t > 0) {
+                        art.once('ready', function () {
+                            try { art.currentTime = hist.t; } catch (e) {}
+                        });
+                    }
                     /* 竖屏自适应（同 VideoCollector）：竖屏时包装器按真实宽高比显示
                        （40vh 上限由 CSS 控制），并联动窗口模式控件显隐 */
                     /* 单地址视频无 .play-container（[Video] 与单行 [play]），
@@ -1622,7 +2080,7 @@
                     var wrapper = el.closest('.play-player-wrapper');
                     var updatePortraitCompact = function () {
                         var compact = el.classList.contains('vc-portrait')
-                            && !art.fullscreen && !el.fcLightbox;
+                            && !art.fullscreen && !art.fullscreenWeb && !el.fcLightbox;
                         el.classList.toggle('vc-portrait-compact', compact);
                     };
                     var applyOrientation = function () {
@@ -1646,27 +2104,50 @@
                         el.style.setProperty('--vc-video-ratio', ratio);
                         updatePortraitCompact();
                     };
-                    /* 时间显示：仅窗口模式按宽度隐藏（<400px）；
-                       灯箱/系统全屏走原生控件逻辑，时间始终显示 */
+                    /* 时间显示：窗口模式按宽度隐藏（<400px）；灯箱/系统全屏走原生
+                       控件逻辑，时间始终显示。详情页移动端横屏窗口例外：保持时间显示 */
                     var updateTimeVisibility = function () {
                         var w = (typeof art.width === 'number' && art.width > 0) ? art.width : (el.clientWidth || 0);
                         el.classList.toggle('vc-hide-time',
-                            !el.fcLightbox && !art.fullscreen && w > 0 && w < 400);
+                            !el.fcLightbox && !art.fullscreen && w > 0 && w < 400
+                            && !(isDetail && isMobileUA && !el.classList.contains('vc-portrait')));
                     };
                     var videoEl = art.template && art.template.$video;
                     if (videoEl) {
                         if (videoEl.videoWidth) applyOrientation();
                         videoEl.addEventListener('loadedmetadata', applyOrientation);
                     }
+                    /* 观看记录：播放中每 3 秒写入一次，暂停立即写入；播完保留结尾进度
+                       （记录定位到片尾、分集序号一并保留），分集序号取 el.fcTabIndex */
+                    var vhSave = function () {
+                        var v = art.template && art.template.$video;
+                        if (!v || !v.duration || !isFinite(v.currentTime)) return;
+                        var time = v.currentTime;
+                        if (v.ended || time > v.duration - 2) time = v.duration;
+                        fcVhSave(histKey, urls.length > 1 ? (el.fcTabIndex || 0) : 0, time);
+                    };
+                    var vhLast = 0;
+                    art.on('timeupdate', function () {
+                        var now = Date.now();
+                        if (now - vhLast < 3000) return;
+                        vhLast = now;
+                        vhSave();
+                    });
+                    art.on('pause', vhSave);
+                    art.on('ended', vhSave);
+                    fcVhSavers.push({ el: el, save: vhSave });
                     art.on('resize', updateTimeVisibility);
                     /* 容器状态标记：灯箱/系统全屏时给 .fc-video 加 fc-arts，CSS 据此切换控件显隐，
                        切换同时重估时间显隐 */
                     var syncArtState = function () {
-                        el.classList.toggle('fc-arts', !!(art.fullscreen || el.fcLightbox));
+                        el.classList.toggle('fc-arts', !!(art.fullscreen || art.fullscreenWeb || el.fcLightbox));
                         updateTimeVisibility();
+                        /* 灯箱/全屏进出后重估蒙版：列表页暂停态回到窗口要重新盖上 */
+                        if (typeof el.fcSyncMask === 'function') el.fcSyncMask();
                     };
-                    /* 声音状态机：灯箱/系统全屏一律有声、回容器一律静音续播，
-                       两条路径走同一幂等函数，覆盖嵌套进出的全部路径组合 */
+                    /* 声音状态机：灯箱/系统全屏一律有声、回容器恢复静音，
+                       两条路径走同一幂等函数，覆盖嵌套进出的全部路径组合；
+                       详情页窗口视频本身有声，退出全屏后保持原音量不静音 */
                     var syncMuted = function () {
                         if (art.fullscreen || el.fcLightbox) {
                             art.muted = false;
@@ -1676,15 +2157,21 @@
                             if (v && typeof window.fcMarkMediaStarted === 'function') {
                                 window.fcMarkMediaStarted(v);
                             }
-                        } else {
+                        } else if (!el.classList.contains('vc-detail')) {
+                            /* 只恢复静音、不主动续播：灯箱内主动暂停的视频回到窗口应保持暂停
+                               （由蒙版接管点击），播放中则本来就未被中断，继续静音播放 */
                             art.muted = true;
-                            if (art.paused) art.play();
                         }
                     };
                     art.on('fullscreen', function () {
                         updatePortraitCompact();
                         syncArtState();
                         syncMuted();
+                    });
+                    /* 网页全屏（仅详情页 PC）：状态标记/竖屏压缩联动；声音全程不变 */
+                    art.on('fullscreenWeb', function () {
+                        updatePortraitCompact();
+                        syncArtState();
                     });
                     /* 视频灯箱：容器临时搬进 body 下浮层，播放不中断，点背景/×/Esc 关闭并搬回原位；
                        浮层挂 body 下不受卡片层叠上下文困锁，滚动锁定复用 html.lightbox-open */
@@ -1734,60 +2221,178 @@
                         syncArtState();
                         syncMuted();
                     };
-                    /* 视频自动播放（后台开关 window.fcVideoAuto）：开启时露出≥一半自动静音播放、
-                       滚出暂停（实例注册进单例观察器，全屏/灯箱不干预）；关闭时盖一次性透明蒙版，
-                       点击静音播放并移除，之后点击播放器进灯箱 */
-                    art.muted = true;
-                    el.addEventListener('click', function (e) {
-                        /* 灯箱/系统全屏：完全交还 Artplayer 原生交互（视频区点击切换播放/暂停、
-                           控制条原生处理），配套 CSS 已让 .art-bottom 整层穿透、仅子控件可点 */
-                        if (el.fcLightbox || art.fullscreen) return;
-                        /* 蒙版点击放行给蒙版自己的监听（本捕获监听先于蒙版执行） */
-                        if (e.target && e.target.classList && e.target.classList.contains('fc-video-mask')) return;
-                        /* 窗口模式：屏蔽原生交互由主题接管——暂停→静音播放；播放中→开灯箱 */
-                        e.stopPropagation();
-                        if (art.paused) {
-                            art.muted = true;
-                            art.play();
-                        } else {
-                            openLightbox();
+                    /* 详情页窗口视频：详情判定已在创建时确定；后台开启自动播放时
+                       进页面即有声自动播放（不做滚动可见范围联动）；播放中的视频
+                       从顶部滚出视口时自动吸顶续播 */
+                    if (isDetail) {
+                        art.muted = false;
+                        el.classList.add('vc-detail');
+                        /* 详情页可能同时存在多个播放器：开启自动播放时只播页面第一个，
+                           其余等用户手动点播 */
+                        if (window.fcVideoAuto && document.querySelector('.fc-video') === el) {
+                            /* 进页面自动播放一次（有声），被浏览器策略拦截则停在首帧。
+                               之后播放/暂停完全由用户与吸顶逻辑控制，不随滚动自动启停；
+                               m3u8 / mpd 需等清单就绪，置起播意图由就绪回调补播 */
+                            art.on('ready', function () {
+                                art.fcWantPlay = true;
+                                var p = art.play();
+                                if (p && p.catch) p.catch(function () {});
+                            });
                         }
-                    }, true);
-                    if (window.fcVideoAuto) {
-                        /* 单例观察器：fcInitMedia 会随分页加载反复执行，观察器全局只建一次；
-                           observe() 会立即回调当前交叉状态，首屏在可视范围内的视频直接开播 */
-                        if (!window.fcVideoAutoIO) {
-                            window.fcVideoAutoIO = new IntersectionObserver(function (entries) {
-                                entries.forEach(function (entry) {
-                                    var target = entry.target;
-                                    var inst = target.fcArt;
-                                    if (!inst) return;
-                                    /* 系统全屏/灯箱不干预（灯箱为有声播放，不能被重置回静音） */
-                                    if (inst.fullscreen || target.fcLightbox) return;
-                                    if (entry.isIntersecting && entry.intersectionRatio >= 0.5) {
-                                        inst.muted = true;
-                                        var p = inst.play();
-                                        if (p && p.catch) p.catch(function () {});
-                                    } else if (!inst.paused) {
-                                        try { inst.pause(); } catch (err) {}
-                                    }
+                        /* 吸顶对所有详情页视频生效，实际只有播放中的视频会触发
+                           （pin 条件含 !art.paused，配合全局媒体互斥同一时刻仅一个在播） */
+                        var stickyClose = null;
+                        var unpinSticky = function () {
+                            el.classList.remove('vc-sticky');
+                            if (wrapper) wrapper.style.height = '';
+                            if (stickyClose) {
+                                stickyClose.remove();
+                                stickyClose = null;
+                            }
+                        };
+                        var pinSticky = function () {
+                            if (el.classList.contains('vc-sticky') || art.fullscreen || art.fullscreenWeb || el.fcLightbox) return;
+                            /* 播放状态双重实时校验：直接查媒体元素 paused（而非仅 Artplayer
+                               实例属性），确保只有真正播放中的视频才会吸顶 */
+                            if (!videoEl || videoEl.paused) return;
+                            /* 吸顶复刻窗口模式布局：宽度与左缘取容器当前视口几何，
+                               高度按宽高比自撑，不居中不缩放 */
+                            var rect = el.getBoundingClientRect();
+                            el.style.setProperty('--vc-sticky-w', Math.round(rect.width) + 'px');
+                            el.style.setProperty('--vc-sticky-left', Math.round(rect.left) + 'px');
+                            /* 锁定原位占位高度：容器转 fixed 后 wrapper 不塌陷，页面不跳动 */
+                            if (wrapper) wrapper.style.height = wrapper.offsetHeight + 'px';
+                            el.classList.add('vc-sticky');
+                            if (!stickyClose) {
+                                stickyClose = document.createElement('button');
+                                stickyClose.type = 'button';
+                                stickyClose.className = 'vc-sticky-close';
+                                stickyClose.setAttribute('aria-label', '关闭小窗');
+                                stickyClose.innerHTML = '&times;';
+                                stickyClose.addEventListener('click', function (e) {
+                                    e.stopPropagation();
+                                    art.pause(); /* pause 监听统一回收吸顶 */
                                 });
-                            }, { threshold: [0, 0.5] });
-                        }
-                        el.fcArt = art;
-                        window.fcVideoAutoIO.observe(el);
+                                el.appendChild(stickyClose);
+                            }
+                        };
+                        art.on('pause', unpinSticky);
+                            /* 观察原位 wrapper 而非容器：吸顶后容器转 fixed 进入视口，
+                               若观察容器自身会立即触发"重新可见"回调把吸顶撤销；
+                               wrapper 恒在文档流。吸顶条件：播放中 + 非全屏/灯箱 +
+                               移动端竖屏除外 + 露出不足一半且顶缘已越过视口顶
+                               （主体从顶部滚出，底部不可见不吸顶），滚回一半以上回原位 */
+                        el.fcStickyIO = new IntersectionObserver(function (entries) {
+                            entries.forEach(function (entry) {
+                                if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
+                                    unpinSticky();
+                                } else if (videoEl && !videoEl.paused && !art.fullscreen && !art.fullscreenWeb && !el.fcLightbox
+                                    && !(isMobileUA && el.classList.contains('vc-portrait'))
+                                    && entry.boundingClientRect.top < 0) {
+                                    pinSticky();
+                                }
+                            });
+                        }, { threshold: [0, 0.5, 0.6] });
+                        el.fcStickyIO.observe(wrapper || el);
                     } else {
+                        art.muted = true;
+                        el.addEventListener('click', function (e) {
+                            /* 灯箱/系统全屏：完全交还 Artplayer 原生交互（视频区点击切换播放/暂停、
+                               控制条原生处理），配套 CSS 已让 .art-bottom 整层穿透、仅子控件可点 */
+                            if (el.fcLightbox || art.fullscreen) return;
+                            /* 蒙版点击放行给蒙版自己的监听（本捕获监听先于蒙版执行） */
+                            if (e.target && e.target.classList && e.target.classList.contains('fc-video-mask')) return;
+                            /* 窗口模式：屏蔽原生交互由主题接管——暂停→静音播放；播放中→开灯箱 */
+                            e.stopPropagation();
+                            if (art.paused) {
+                                art.muted = true;
+                                art.fcWantPlay = true;
+                                art.play();
+                            } else {
+                                openLightbox();
+                            }
+                        }, true);
+                        /* 窗口播放器未播放（暂停/停止）时覆盖透明蒙版：点击蒙版静音播放，
+                           蒙版随播放事件自动移除；播放中点击播放器即开灯箱
+                           （开启/关闭自动播放共用同一套点击逻辑） */
                         var mask = document.createElement('div');
                         mask.className = 'fc-video-mask';
                         mask.addEventListener('click', function (e) {
                             /* 只小窗口静音播放，不放大；蒙版移除后点击播放器才进灯箱 */
                             e.stopPropagation();
                             art.muted = true;
+                            art.fcWantPlay = true;
                             var pp = art.play();
                             if (pp && pp.catch) pp.catch(function () {});
-                            mask.remove();
                         });
-                        el.appendChild(mask);
+                        var syncMask = function () {
+                            /* 灯箱/全屏内不盖蒙版（交还原生交互） */
+                            if (art.fullscreen || art.fullscreenWeb || el.fcLightbox) {
+                                if (mask.parentNode) mask.remove();
+                                return;
+                            }
+                            var paused = videoEl ? videoEl.paused : art.paused;
+                            if (paused) {
+                                if (!mask.parentNode) el.appendChild(mask);
+                            } else if (mask.parentNode) {
+                                mask.remove();
+                            }
+                        };
+                        ['play', 'pause', 'ended', 'ready'].forEach(function (ev) {
+                            art.on(ev, syncMask);
+                        });
+                        /* 暴露给 syncArtState：灯箱/全屏进出后重估蒙版 */
+                        el.fcSyncMask = syncMask;
+                        syncMask();
+                        /* 同一屏可能同时存在多个播放器：中间的视频不足 50% 不会自动播放，
+                           滚动期间按实时暂停状态补盖蒙版（单例监听，rAF 合并），
+                           确保任何暂停的窗口播放器都有可点的透明蒙版 */
+                        if (!window.fcMaskScrollBound) {
+                            window.fcMaskScrollBound = true;
+                            var maskTick = false;
+                            window.addEventListener('scroll', function () {
+                                if (maskTick) return;
+                                maskTick = true;
+                                requestAnimationFrame(function () {
+                                    maskTick = false;
+                                    document.querySelectorAll('.fc-video').forEach(function (box) {
+                                        if (typeof box.fcSyncMask === 'function') box.fcSyncMask();
+                                    });
+                                });
+                            }, { passive: true });
+                        }
+                        if (window.fcVideoAuto) {
+                            /* 单例观察器：fcInitMedia 会随分页加载反复执行，观察器全局只建一次；
+                               observe() 会立即回调当前交叉状态，首屏在可视范围内的视频直接开播 */
+                            if (!window.fcVideoAutoIO) {
+                                window.fcVideoAutoIO = new IntersectionObserver(function (entries) {
+                                    entries.forEach(function (entry) {
+                                        var target = entry.target;
+                                        var inst = target.fcArt;
+                                        if (!inst) return;
+                                        /* 系统全屏/灯箱不干预（灯箱为有声播放，不能被重置回静音） */
+                                        if (inst.fullscreen || target.fcLightbox) return;
+                                        if (entry.isIntersecting && entry.intersectionRatio >= 0.5) {
+                                            inst.muted = true;
+                                            /* 记录起播意图：m3u8 在 hls 清单就绪前 play 会失败，
+                                               MANIFEST_PARSED 时据此补播 */
+                                            inst.fcWantPlay = true;
+                                            var p = inst.play();
+                                            if (p && p.catch) p.catch(function () {});
+                                        } else if (entry.intersectionRatio < 0.5 && !inst.paused) {
+                                            inst.fcWantPlay = false;
+                                            try { inst.pause(); } catch (err) {}
+                                        }
+                                        /* 滑动自动播放/暂停后主动重估蒙版：不依赖 play/pause
+                                           事件到达顺序，暂停态必定盖上可点击的透明蒙版
+                                           （观察器单例复用，须按 target 取各自的蒙版函数） */
+                                        if (typeof target.fcSyncMask === 'function') target.fcSyncMask();
+                                    });
+                                }, { threshold: [0, 0.5] });
+                            }
+                            el.fcArt = art;
+                            window.fcVideoAutoIO.observe(el);
+                        }
                     }
                     updateTimeVisibility();
                 } catch (err) {}
@@ -1898,7 +2503,10 @@
     /* 包含随页面替换而需重新绑定/重扫的部分；document 级委托交互与静态元素
        （顶栏、音乐、浮钮、弹窗、灯箱）均一次性绑定，不在此列 */
     window.fcInitPage = function () {
+        /* 先用服务端 cookie 校正本地游客记录，再渲染资料区/浮钮 */
+        fcSyncGuestFromServer();
         fcInitProfile();
+        fcSyncForgetBtn();
         fcInitTime();
         fcInitMedia();
         var loadmore = document.getElementById('fc-loadmore');
@@ -2003,6 +2611,37 @@
         fcInitLikeState();
         fcEnableLineNumbers(document);
         fcAutoDetectCode(document);
+
+        /* 滚动锚点恢复：从详情页返回列表（URL 与离开记录匹配）时，
+           先把分页内容补齐到目标高度，再滚回离开时的可视位置 */
+        try {
+            var fcRec = JSON.parse(sessionStorage.getItem('fcListRestore') || 'null');
+            if (fcRec && fcRec.url === location.href && fcRec.y > 0 && Date.now() - fcRec.t < 1800000) {
+                sessionStorage.removeItem('fcListRestore');
+                var fcNeedMore = function () {
+                    return document.documentElement.scrollHeight - window.innerHeight < fcRec.y;
+                };
+                var fcApplyAnchor = function () {
+                    window.scrollTo(0, fcRec.y);
+                };
+                if (!fcNeedMore() || !loadmore) {
+                    fcApplyAnchor();
+                } else {
+                    /* 高度不足：轮询追加下一页（fcLoadNext 自带防重入），
+                       直到内容够高或没有下一页；上限 30 轮防异常死循环 */
+                    var fcTurns = 0;
+                    var fcRestoreStep = function () {
+                        if (!fcNeedMore() || !loadmore.getAttribute('data-next') || fcTurns++ > 30) {
+                            fcApplyAnchor();
+                            return;
+                        }
+                        fcLoadNext();
+                        setTimeout(fcRestoreStep, 120);
+                    };
+                    fcRestoreStep();
+                }
+            }
+        } catch (e) {}
     };
 
     /* ============ Prism 行号 ============ */
@@ -2055,6 +2694,17 @@
         window.fcInitPage();
     });
 })();
+
+/* ============ 列表滚动锚点：整页跳转模式下的记录通道 ============ */
+/* 整页离开前若处于列表页，记录 URL 与滚动位置，返回时由 fcInitPage 恢复；
+   PJAX 模式由 navigate 入口记录（PJAX 点击不触发 pagehide），两通道互补 */
+window.addEventListener('pagehide', function () {
+    try {
+        if (document.getElementById('fc-list')) {
+            sessionStorage.setItem('fcListRestore', JSON.stringify({ url: location.href, y: window.scrollY, t: Date.now() }));
+        }
+    } catch (e) {}
+});
 
 /* ============ PJAX：站内无刷新跳转 ============ */
 /* fetch 新页面替换 .fc-page 主体（顶栏节点移植保留背景音乐），head 资源按需补载，
@@ -2204,6 +2854,15 @@
     function navigate(url, push) {
         if (navigating) return;
         navigating = true;
+        /* 视频观看记录：PJAX 切页不触发 pause/pagehide，离开前主动写入当前进度 */
+        if (typeof window.fcVideoHistoryFlush === 'function') window.fcVideoHistoryFlush();
+        /* 列表滚动锚点：离开列表页（首页/作者/分类/标签/搜索/日期均有 .fc-list）
+           前记录当前 URL 与滚动位置，返回时由 fcInitPage 恢复 */
+        try {
+            if (document.getElementById('fc-list')) {
+                sessionStorage.setItem('fcListRestore', JSON.stringify({ url: location.href, y: window.scrollY, t: Date.now() }));
+            }
+        } catch (e) {}
         if (window.NProgress) NProgress.start();
         fcShowPjaxSkeleton();
         var have = currentAssets();

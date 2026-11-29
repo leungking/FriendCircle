@@ -5,14 +5,14 @@
  *
  * @package FriendCircle
  * @author Xiao
- * @version 1.1.3
+ * @version 1.1.6
  * @link https://xiao.cn.mt
  */
 if (!defined('__TYPECHO_ROOT_DIR__')) exit;
 
 /* 主题版本号：控制台横幅显示，与 index.php 头注释 @version 保持一致 */
 if (!defined('FC_VERSION')) {
-    define('FC_VERSION', '1.1.3');
+    define('FC_VERSION', '1.1.6');
 }
 
 // 评论渲染与查询函数集（fcCommentToken / fcInlineCommentsHtml / fcInlineCommentForm 等）
@@ -114,7 +114,7 @@ function themeConfig($form)
         ),
         '0',
         _t('插入位置按钮'),
-        _t('开启后文章编辑器工具栏显示「📍 插入位置」按钮，点击把编辑者 IP 归属地（如 江西·赣州）填入「所在位置」字段；首次开启自动下载 ip2region 数据库到主题 assets/ipdb/ 目录（IPv4 约 11MB + IPv6 约 37MB，境内外多源自动切换）')
+        _t('开启后文章编辑器工具栏显示「插入位置」按钮，点击把编辑者 IP 归属地（如 江西·赣州）填入「所在位置」字段；首次开启自动下载 ip2region 数据库到主题 assets/ipdb/ 目录（IPv4 约 11MB + IPv6 约 37MB，境内外多源自动切换）')
     ));
 
     /* 数据库下载不放在保存流程里：下载耗时可达数分钟，PHP max_execution_time（默认 30s）
@@ -129,6 +129,14 @@ function themeConfig($form)
         '1',
         _t('视频自动播放'),
         _t('默认开启：可视范围内的视频自动静音播放，滚出可视范围自动暂停。关闭后点击播放器静音播放（一次性蒙版）。播放中点击播放器进入灯箱（有声、带原生控件），关闭灯箱后回到容器继续静音播放')
+    ));
+
+    $form->addInput(new Typecho_Widget_Helper_Form_Element_Textarea(
+        'fcBiliCookie',
+        null,
+        '',
+        _t('B 站解析 Cookie'),
+        _t('插入 B 站视频（[play] 填 bilibili.com/video/BV… 或 b23.tv 短链）时由主题解析为 1080P 音视频播放。需登录 B 站后复制 Cookie：SESSDATA 必须填「已 URL 编码」的原始值（形如 xxx%2Cxxx，浏览器开发者工具里看到的那种）；也可带上 bili_jct、DedeUserID、buvid3。未配置时只能播放低清晰度')
     ));
 
     $form->addInput(new Typecho_Widget_Helper_Form_Element_Textarea(
@@ -800,14 +808,18 @@ function fcMomentHtml($archive, $detail = false)
     // 输出一致的提取逻辑；详情页在正文原位渲染播放器
     $fcRaw = FC_Media::parse((string) $archive->content);
     if ($detail) {
-        $text = fcLinkBlank($fcRaw);
+        // 正文里的 {:表情码:} 还原为表情图片（与评论共用 OwO.json）
+        $text = fcOwOReplace(fcLinkBlank($fcRaw));
     } else {
         list($fcPlayers, $fcClean) = fcExtractPlayers($fcRaw);
         // 播放器仅首页独立输出：去掉分集切换按钮（fc-video 无该结构，不受影响）
         $fcVideo = preg_replace('/<div class="video-tabs">.*?<\/div>/s', '', $fcPlayers);
-        $text = fcMomentText($fcClean, true);
+        $text = fcOwOReplace(fcMomentText($fcClean, true));
     }
-    $images = $detail ? array() : fcImages($fcRaw);
+    // 九宫格最多 9 张，超出部分在第 9 张上以「+N」提示
+    $fcAllImages = $detail ? array() : fcImages($fcRaw, PHP_INT_MAX);
+    $images = array_slice($fcAllImages, 0, 9);
+    $fcMoreImages = count($fcAllImages) - count($images);
     $location = trim((string) ($archive->fields->location ?? ''));
     // $archive->date('Y-m-d') 是输出型魔术调用（直接 echo 且返回 null），
     // 必须取 Date 对象 format 返回值，否则日期裸露在列表外、卡片内时间为空
@@ -850,9 +862,12 @@ function fcMomentHtml($archive, $detail = false)
 
             <?php if ($images): ?>
                 <div class="fc-gallery">
-                    <?php foreach ($images as $image): ?>
+                    <?php foreach ($images as $fcIndex => $image): ?>
                         <div class="fc-photo">
                             <img src="<?php echo htmlspecialchars($image, ENT_QUOTES, 'UTF-8'); ?>" alt="" loading="lazy">
+                            <?php if (8 === $fcIndex && $fcMoreImages > 0): ?>
+                                <span class="fc-photo-more">+<?php echo (int) $fcMoreImages; ?></span>
+                            <?php endif; ?>
                         </div>
                     <?php endforeach; ?>
                 </div>
